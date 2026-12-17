@@ -54,7 +54,7 @@ MAX_LINES_PER_CALL = 24
 MAX_LINE_CHARS = 2000
 
 TOOL_DESCRIPTION = (
-    "Hand Freefall the next command lines to run on the user's Mac. Each string is one command in the "
+    "Hand Freefall the next command lines to run on the user's computer. Each string is one command in the "
     'Freefall grammar from your instructions (for example: press cmd+t, click 412 230, type "hello", '
     'done "summary"). Freefall checks every line with its safety gate before anything happens.'
 )
@@ -184,9 +184,57 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _windows_codex(path: Path) -> str | None:
+    """Accept only a local, regular Codex executable with restricted NTFS permissions."""
+    if not path.is_absolute() or len(path.drive) != 2 or path.name.lower() not in {
+        "codex.exe", "codex-x86_64-pc-windows-msvc.exe"
+    }:
+        return None
+    # No user data is interpolated into PowerShell. Reject unknown ACE types,
+    # null DACLs, links and any grant of write/delete rights to another user.
+    check = r"""
+$ErrorActionPreference = 'Stop'
+$trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,
+             'S-1-5-18', 'S-1-5-32-544')
+$p = $env:FREEFALL_CHECK_FILE
+if (!(Test-Path -LiteralPath $p -PathType Leaf)) { exit 1 }
+foreach ($item in @($p, [IO.Path]::GetDirectoryName($p))) {
+    $acl = Get-Acl -LiteralPath $item
+    if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { exit 1 }
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $sd.DiscretionaryAcl) { exit 1 }
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        if ($ace.AceType -eq 'AccessDenied') { continue }
+        if ($ace.AceType -ne 'AccessAllowed') { exit 1 }
+        if (($trusted -notcontains $ace.SecurityIdentifier.Value) -and
+            ($ace.AccessMask -band 0x500D0156)) { exit 1 }
+    }
+}
+Write-Output 'verified'
+"""
+    try:
+        if path.resolve(strict=True) != path or any(
+            x.stat(follow_symlinks=False).st_file_attributes & 0x400
+            for x in (path, *path.parents)
+        ):
+            return None
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        result = subprocess.run(
+            [str(shell), "-NoProfile", "-NonInteractive", "-Command", check],
+            env={**{k: os.environ[k] for k in ("SystemRoot", "WINDIR", "TEMP", "TMP") if k in os.environ},
+                 "FREEFALL_CHECK_FILE": str(path)},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=15,
+        )
+        if result.returncode == 0 and result.stdout.strip() == b"verified":
+            return str(path)
+    except (OSError, RuntimeError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def ownership_issue() -> str | None:
     """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
+    if os.name != "nt" and not hasattr(os, "getuid"):
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
             "are unavailable on this platform. Choose another provider."
@@ -196,7 +244,7 @@ def ownership_issue() -> str | None:
 
 def _safe_owner(path: Path) -> bool:
     """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
-    if ownership_issue():
+    if os.name == "nt" or ownership_issue():
         return False
     try:
         st = path.stat()
@@ -212,6 +260,8 @@ def trusted_executable(path: str | Path) -> str | None:
     nobody but root, admins or this user can replace: the file, its folder,
     and the file and folder a symlink points to. Else None."""
     p = Path(path)
+    if os.name == "nt":
+        return _windows_codex(p)
     if not p.is_absolute():
         return None
     try:
@@ -255,6 +305,12 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
     if explicit:
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
+    if os.name == "nt":
+        root = env.get("LOCALAPPDATA")
+        if not root:
+            return None
+        folder = Path(root) / "Microsoft/WinGet/Packages/OpenAI.Codex_Microsoft.Winget.Source_8wekyb3d8bbwe"
+        return trusted_executable(folder / "codex-x86_64-pc-windows-msvc.exe")
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
@@ -297,6 +353,12 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if os.name == "nt":
+        for key in ("USERPROFILE", "LOCALAPPDATA", "APPDATA", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+            if key in env:
+                out[key] = env[key]
+        out["PATH"] = os.path.dirname(codex)
+        return out
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
